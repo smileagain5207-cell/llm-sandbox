@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check .
+
+  unit:
+    # 不依赖 Docker：静态策略 + 配额 + 代码包装（秒级）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]   # pyproject 声明 >=3.11，至少别只测一个
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -r requirements.txt
+      - run: python -m pytest tests -v -m "not escape"
+
+  isolation:
+    # 真跑容器：8 类逃逸用例 + jail 用例 + MCP 握手 + 池化不变式
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: 预拉镜像（避免第一个用例超时）
+        run: docker pull python:3.12-slim
+      - name: 完整测试套件
+        run: python -m pytest tests -v
+      - name: 冷启动基线（顺带记录原生 Linux 的数字）
+        run: python scripts/bench.py 5
+      - name: 威胁模型表
+        run: python scripts/threat_report.py
