@@ -26,11 +26,12 @@ import contextlib
 import json
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import docker
 import requests
-from docker.errors import APIError, DockerException, ImageNotFound
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.types import Ulimit
 
@@ -203,8 +204,48 @@ class ExecResult:
 
 
 def _truncate(raw: bytes, limit: int) -> tuple[str, bool]:
+    """按字节截断，但回退到 UTF-8 字符边界。
+
+    直接 `raw[:limit].decode("utf-8", "replace")` 会把一个多字节能字符切成两半，
+    末尾变成 U+FFFD（``）。中文输出里这很常见，对调用方来说也多了一个脏字符。
+    """
     cut = len(raw) > limit
-    return raw[:limit].decode("utf-8", "replace"), cut
+    if cut:
+        end = limit
+        while end > 0 and (raw[end] & 0xC0) == 0x80:    # 回退过掉续字节
+            end -= 1
+        raw = raw[:end]
+    return raw.decode("utf-8", "replace"), cut
+
+
+def _parse_docker_time(value: str) -> datetime | None:
+    """Docker 的 Created 是 2024-01-01T12:00:00.123456789Z（纳秒），
+    fromisoformat 对 9 位小数不一定吃得下，所以只取到秒。"""
+    try:
+        return datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
+    except (ValueError, TypeError):
+        return None
+
+
+def reap_stale_containers(client: docker.DockerClient, *, max_age_s: float) -> int:
+    """删除带 app=llm-sandbox 标签、创建时间早于 max_age_s 秒的容器，返回删除数量。
+
+    为何需要：进程被杀掉时，正在跑的那个容器没人删（finally 没机会执行）。
+    服务启动时调一次。用**创建时间**而不是状态判断 —— 正在跑但也超龄的也是上一个
+    进程留下的，单机部署下没有别的 owner。
+    """
+    removed = 0
+    now = datetime.now(UTC)
+    for c in client.containers.list(all=True, filters={"label": "app=llm-sandbox"}):
+        created = _parse_docker_time(str(c.attrs.get("Created") or ""))
+        if created is None or (now - created).total_seconds() < max_age_s:
+            continue
+        with contextlib.suppress(APIError, NotFound):
+            c.kill()
+        with contextlib.suppress(APIError, NotFound):
+            c.remove(force=True)
+            removed += 1
+    return removed
 
 
 class SandboxExecutor:
@@ -236,6 +277,11 @@ class SandboxExecutor:
                 self.client.images.pull(self.image)
             except (APIError, requests.exceptions.RequestException) as e:
                 raise SandboxUnavailable(f"无法获取镜像 {self.image}：{e}") from e
+
+    # ── 残留回收 ──────────────────────────────────────────
+    def reap_stale(self, max_age_s: float | None = None) -> int:
+        age = config.STALE_CONTAINER_AGE_S if max_age_s is None else max_age_s
+        return reap_stale_containers(self.client, max_age_s=age)
 
     # ── 容器参数：所有加固都在这一处 ────────────────────────
     def _create_kwargs(self, command: list[str], input_env: dict[str, str],
@@ -269,6 +315,11 @@ class SandboxExecutor:
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONHASHSEED": "0",
                 "TZ": "UTC",
+                # BLAS/OpenMP 线程数固定成 1：多线程归约顺序不同会让浮点结果末位漂移，
+                # 同一份代码换台机器（核数不同）就跑不出同一个数。代价是数值计算变慢。
+                "OPENBLAS_NUM_THREADS": config.BLAS_THREADS,
+                "OMP_NUM_THREADS": config.BLAS_THREADS,
+                "MKL_NUM_THREADS": config.BLAS_THREADS,
             },
             "working_dir": "/",
             "detach": True,

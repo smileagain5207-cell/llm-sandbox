@@ -105,11 +105,20 @@ print(json.dumps({"total": total}))
 | 代码大小 | 32 KB | `app/config.py` |
 | input 大小 | 1 MiB（超过回 413） | `app/config.py` |
 | stdout / stderr | 64 KB / 2 KB，超出截断 | `app/executor.py` |
-| 单租户并发 / 速率 | 2 / 10 次每 10 秒（令牌桶） | `app/quota.py` |
+| 单租户并发 / 速率 | 2 / 10 次每 10 秒（滑动窗口） | `app/quota.py` |
 | 全局并发 | 8 | `app/quota.py` |
 | 租户表上限 | 10000，满了先回收空闲租户，再满就 429 | `app/config.py` |
 
 环境变量：`SANDBOX_MODE=strict|debug`，默认 `strict`。`debug` 关掉容器内的 builtins 收窄，只用来做对照实验，别在生产开。其余见 `app/config.py`。
+
+其它几个开关：
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `SANDBOX_AUDIT_LOG` | 空（关闭） | 每次执行（含被静态策略拒掉的）追加一行 JSON：租户、代码指纹、退出码、耗时、违规数。不存源码 |
+| `SANDBOX_REAP_ON_START` | 1 | 启动时回收上次进程留下的容器（进程被 kill 时 finally 没机会执行） |
+| `SANDBOX_STALE_CONTAINER_AGE_S` | 600 | 回收只看创建时间：早于这个秒数才删，不碰刚开始跑的 |
+| `SANDBOX_BLAS_THREADS` | 1 | 固定 `OPENBLAS/OMP/MKL_NUM_THREADS`，否则多线程浮点归约顺序不同会让末位漂移 |
 
 ## 威胁模型与实测结果
 
@@ -283,7 +292,7 @@ fork 炸弹这次跑到的是超时那条路径。威胁表里的证据是 `BLOC
 - 只支持 Python，多语言要按语言切镜像
 - 代码通过 `-c` 传入，上限 32 KB。更大的场景应该改成挂载只读文件
 - input 上限 1 MiB，走分片环境变量传输（单片 48KB），受 Linux `ARG_MAX`（约 2MB）约束。再大得换传输通道，调参数没用
-- 没有做执行结果落库和审计存储。接口返回 `duration_ms` / `exit_code`，接入方自己落
+- 没有做执行结果落库和审计存储。可选开 `SANDBOX_AUDIT_LOG` 写 JSONL（租户 / 代码指纹 / 退出码 / 耗时），但没有查询接口和保留策略，接入方自己接日志系统沉淀
 - 预热池默认关闭。它换来吞吐，代价是 OOM 判定变成启发式
 - 50 并发以上要换环境。本机（Windows + Docker Desktop）在这个量级 daemon 会失去响应，这是环境上限不是代码 bug，但也意味着并发数据只在小规模区间可信
 - gVisor 只有接入点，没有实测数据，本机 daemon 未注册 `runsc`
@@ -337,7 +346,8 @@ app/policy.py     AST 白名单（第一层）
 app/executor.py   容器隔离执行 + 容器内 builtins 收窄（核心约 300 行）
 app/pool.py       预热容器池（可选：SANDBOX_POOL_SIZE，一次一用不变式）
 app/service.py    执行服务（HTTP / MCP / function calling 共用一份逻辑）
-app/quota.py      租户并发 + 令牌桶限速 + 有界租户表
+app/quota.py      租户并发 + 滑动窗口限速 + 有界租户表
+app/audit.py        审计记录（JSONL，默认关闭）
 app/main.py       FastAPI 接口
 app/mcp_server.py MCP server（stdio）
 app/tools.py      工具定义（MCP / function calling 共用）
@@ -348,7 +358,9 @@ tests/test_bypass.py    静态策略的已知缺口 → 容器兜住的证明
 tests/test_pool.py      预热池的一次一用 / 无状态泄漏不变式
 tests/test_policy.py    静态策略用例
 tests/test_api.py       HTTP 契约（鉴权 / 短路 / 超时 / 限流 / 大 input）
-tests/test_quota.py     配额用例（含租户表上界）
+tests/test_quota.py     配额用例（含租户表上界与窗口边界）
+tests/test_units.py     截断 / 审计单测（不依赖 Docker）
+tests/test_reaper.py    残留容器回收
 tests/test_tools.py     function calling schema + 分派
 tests/test_mcp.py       MCP 子进程握手 / tools-list / tools-call
 scripts/demo.py           端到端 demo（真实 HTTP + 真实容器）
@@ -362,7 +374,7 @@ sandbox_image/Dockerfile  可选：带 pandas / numpy 的运行镜像
 ## 测试与 CI
 
 ```
-102 passed in 77.91s
+119 passed in 94.41s
 ```
 
 CI（`.github/workflows/ci.yml`）分三个 job：

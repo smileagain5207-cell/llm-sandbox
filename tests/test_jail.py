@@ -165,6 +165,28 @@ def test_module_whitelist_is_enforced_at_runtime(strict_executor, no_leftover_co
 
 
 @pytest.mark.escape
+def test_determinism_env_is_pinned(strict_executor, no_leftover_containers):
+    """可复现性：时区 / hash / BLAS 线程数都得固定。
+
+    BLAS 线程数不固定的话，同一份 numpy 代码在核数不同的机器上浮点末位会漂。
+    拿 debug 模式读 env（strict 下用户代码看不到 os）。
+    """
+    ex = SandboxExecutor(mode="debug", client=strict_executor.client)
+    res = ex.run(
+        "import os, json\n"
+        "print(json.dumps({k: os.environ.get(k) for k in "
+        "('TZ', 'PYTHONHASHSEED', 'OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS')}))\n",
+        timeout_ms=15000,
+    )
+    assert res.exit_code == 0, res.stderr
+    env = res.parsed_stdout()
+    assert env["TZ"] == "UTC"
+    assert env["PYTHONHASHSEED"] == "0"
+    for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert env[k] == "1", f"{k} 没固定：{env}"
+
+
+@pytest.mark.escape
 def test_whitelisted_stdlib_still_imports(strict_executor, no_leftover_containers):
     """回归用例：收紧 builtins 时最容易不小心把 import 机制一起打死。
 

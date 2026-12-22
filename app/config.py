@@ -49,3 +49,18 @@ GLOBAL_MAX_CONCURRENCY = _int("GLOBAL_MAX_CONCURRENCY", 8)
 # 租户表容量上限：tenant_id 来自请求体，没上限就是「谁都能把你的内存吃干净」。
 # 满了之后只回收「没在跑、速率窗口已过期」的租户，不再收就 429。
 MAX_TENANTS = _int("MAX_TENANTS", 10_000)
+
+# ── 审计 ──────────────────────────────────────────────────
+# 每次执行（包括被静态策略拒掉的）追一行 JSON。空字符串 = 关闭。
+AUDIT_LOG = os.environ.get("SANDBOX_AUDIT_LOG", "")
+
+# ── 启动回收 ──────────────────────────────────────────────
+# 进程被杀掉时，正在跑的容器没人删。服务启动时回收带 app=llm-sandbox 标签、
+# 创建时间早于这个秒数的容器（不判定状态：正在跑但也超龄的也是上一个进程留下的）。
+STALE_CONTAINER_AGE_S = _int("SANDBOX_STALE_CONTAINER_AGE_S", 600)
+REAP_ON_START = os.environ.get("SANDBOX_REAP_ON_START", "1").lower() not in ("0", "false")
+
+# ── 可复现性 ──────────────────────────────────────────────
+# 固定 BLAS / OpenMP 线程数：多线程浮点归约顺序不同会让末位漂移，
+# 同一代码换台核数不同的机器就算不出同一个数。代价是数值计算变慢。
+BLAS_THREADS = os.environ.get("SANDBOX_BLAS_THREADS", "1")

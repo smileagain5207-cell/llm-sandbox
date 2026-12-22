@@ -10,7 +10,7 @@ import logging
 import os
 from typing import Any
 
-from app import config
+from app import audit, config
 from app.executor import SandboxExecutor, SandboxUnavailable, check_input_size
 from app.policy import check_code
 from app.quota import QuotaExceeded, QuotaManager
@@ -77,7 +77,7 @@ class SandboxService:
         # 第一道防线：命中就直接返回，不启动容器（duration_ms = 0）
         violations = check_code(code)
         if violations:
-            return {
+            payload = {
                 "stdout": "",
                 "stderr": "; ".join(f"L{v.line} {v.rule}: {v.detail}" for v in violations),
                 "exit_code": None,
@@ -87,6 +87,10 @@ class SandboxService:
                 "truncated": {},
                 "result": {"violations": [v.as_dict() for v in violations]},
             }
+            # 被拦的也要记：审计要能回答「谁试过跑什么」
+            audit.record(tenant_id=tenant_id, code=code, result=payload,
+                         violations=[v.as_dict() for v in violations])
+            return payload
 
         try:
             self.quota.acquire(tenant_id)
@@ -107,6 +111,7 @@ class SandboxService:
                  tenant_id, res.exit_code, res.duration_ms, res.timed_out, res.oom_killed)
         payload = res.as_dict()
         payload["result"] = res.parsed_stdout()
+        audit.record(tenant_id=tenant_id, code=code, result=payload)
         return payload
 
 
