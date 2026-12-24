@@ -144,3 +144,72 @@ def test_concurrency_rejection_does_not_consume_rate(monkeypatch):
     q.acquire("t")                            # 速率名额应该还剩 4 个，不该被拒
     q.release("t")
     assert q.snapshot()["tenants"]["t"]["window_count"] == 2
+
+
+# ── 并发满时排队等空位（wait_ms > 0） ─────────────────────
+
+
+def test_waiting_request_gets_the_slot_after_release():
+    """并发满了不一定要立刻 429：等一会儿，另一个释放后就能进来。"""
+    import threading
+    import time
+
+    q = QuotaManager(tenant_concurrency=1, rate_limit=100, window_s=60, global_concurrency=10)
+    q.acquire("t")                              # 占住唯一并发名额
+
+    done = threading.Event()
+    result = {}
+
+    def waiter():
+        t0 = time.monotonic()
+        q.acquire("t", wait_ms=2000)
+        result["waited"] = time.monotonic() - t0
+        q.release("t")
+        done.set()
+
+    th = threading.Thread(target=waiter)
+    th.start()
+    time.sleep(0.1)
+    assert not done.is_set()                   # 确实在等，不是直接进来了
+    q.release("t")                            # 放出一个名额
+    assert done.wait(2.0), "release 之后没被唤醒"
+    th.join(1.0)
+    assert result["waited"] >= 0.05
+
+
+def test_waiting_request_times_out_with_429():
+    import time
+
+    q = QuotaManager(tenant_concurrency=1, rate_limit=100, window_s=60, global_concurrency=10)
+    q.acquire("t")
+    t0 = time.monotonic()
+    with pytest.raises(QuotaExceeded) as e:
+        q.acquire("t", wait_ms=120)
+    assert e.value.kind == "concurrency"
+    assert time.monotonic() - t0 >= 0.1
+
+
+def test_rate_limit_is_not_queued():
+    """速率超限排队没意义（要等窗口滑动），要直接拒。"""
+    import time
+
+    q = QuotaManager(tenant_concurrency=10, rate_limit=1, window_s=60, global_concurrency=10)
+    q.acquire("t")
+    q.release("t")
+    t0 = time.monotonic()
+    with pytest.raises(QuotaExceeded) as e:
+        q.acquire("t", wait_ms=500)
+    assert e.value.kind == "rate"
+    assert time.monotonic() - t0 < 0.1
+
+
+def test_queue_wait_default_is_immediate():
+    """不传 wait_ms 就是旧行为：立刻拒。"""
+    import time
+
+    q = QuotaManager(tenant_concurrency=1, rate_limit=100, window_s=60, global_concurrency=10)
+    q.acquire("t")
+    t0 = time.monotonic()
+    with pytest.raises(QuotaExceeded):
+        q.acquire("t")
+    assert time.monotonic() - t0 < 0.05

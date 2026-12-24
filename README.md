@@ -108,6 +108,7 @@ print(json.dumps({"total": total}))
 | 单租户并发 / 速率 | 2 / 10 次每 10 秒（滑动窗口） | `app/quota.py` |
 | 全局并发 | 8 | `app/quota.py` |
 | 租户表上限 | 10000，满了先回收空闲租户，再满就 429 | `app/config.py` |
+| 并发满时的排队 | 默认不等，直接 429（`SANDBOX_QUEUE_WAIT_MS` 可设上限） | `app/quota.py` |
 
 环境变量：`SANDBOX_MODE=strict|debug`，默认 `strict`。`debug` 关掉容器内的 builtins 收窄，只用来做对照实验，别在生产开。其余见 `app/config.py`。
 
@@ -119,6 +120,8 @@ print(json.dumps({"total": total}))
 | `SANDBOX_REAP_ON_START` | 1 | 启动时回收上次进程留下的容器（进程被 kill 时 finally 没机会执行） |
 | `SANDBOX_STALE_CONTAINER_AGE_S` | 600 | 回收只看创建时间：早于这个秒数才删，不碰刚开始跑的 |
 | `SANDBOX_BLAS_THREADS` | 1 | 固定 `OPENBLAS/OMP/MKL_NUM_THREADS`，否则多线程浮点归约顺序不同会让末位漂移 |
+| `SANDBOX_QUEUE_WAIT_MS` | 0 | 并发满时最多排队等多久再 429。只对并发排队，速率超限直接拒 |
+| `SANDBOX_POOL_SIZE` | 0 | 预热池容器数；超过 `GLOBAL_MAX_CONCURRENCY` 时按上限取（池开多大就是多少常驻容器） |
 
 ## 威胁模型与实测结果
 
@@ -374,7 +377,7 @@ sandbox_image/Dockerfile  可选：带 pandas / numpy 的运行镜像
 ## 测试与 CI
 
 ```
-119 passed in 94.41s
+125 passed in 75.15s
 ```
 
 CI（`.github/workflows/ci.yml`）分三个 job：

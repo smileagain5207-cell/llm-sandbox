@@ -129,3 +129,7 @@ def test_limits_endpoint_reports_quota(client):
     assert body["mode"] == config.SANDBOX_MODE
     assert body["max_input_bytes"] == config.MAX_INPUT_BYTES
     assert "quota" in body
+    assert "queue_wait_ms" in body and "pool_size" in body
+    assert body["max_total_memory_mb"] == (config.GLOBAL_MAX_CONCURRENCY
+                                           * config.MEMORY_MB)
+    assert body["quota"]["rate_window"] == "sliding"

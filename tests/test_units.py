@@ -114,3 +114,37 @@ def test_service_audits_both_blocked_and_executed(tmp_path, monkeypatch):
     assert len(lines) == 2
     assert lines[0]["violations"] >= 1 and lines[0]["exit_code"] is None
     assert lines[1]["violations"] == 0 and lines[1]["exit_code"] == 0
+
+
+# ── 服务关闭 / 池大小约束 ──────────────────────────────
+
+
+def test_service_close_calls_executor_close_and_is_idempotent():
+    from app.service import SandboxService
+
+    class _Closable(_StubExecutor):
+        def __init__(self):
+            super().__init__()
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    ex = _Closable()
+    svc = SandboxService(executor=ex)
+    svc.close()
+    svc.close()                                       # 第二次不该报错
+    assert ex.closed == 1
+    assert svc._executor is None
+
+
+def test_effective_pool_size_is_capped_by_global_concurrency(monkeypatch):
+    """池开多大就是多少常驻容器，不能超过全局并发上限。"""
+    from app.service import effective_pool_size
+
+    monkeypatch.setattr(config, "GLOBAL_MAX_CONCURRENCY", 8)
+    assert effective_pool_size(0) == 0
+    assert effective_pool_size(-1) == 0
+    assert effective_pool_size(2) == 2
+    assert effective_pool_size(8) == 8
+    assert effective_pool_size(64) == 8

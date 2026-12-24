@@ -64,3 +64,9 @@ REAP_ON_START = os.environ.get("SANDBOX_REAP_ON_START", "1").lower() not in ("0"
 # 固定 BLAS / OpenMP 线程数：多线程浮点归约顺序不同会让末位漂移，
 # 同一代码换台核数不同的机器就算不出同一个数。代价是数值计算变慢。
 BLAS_THREADS = os.environ.get("SANDBOX_BLAS_THREADS", "1")
+
+# ── 排队等待 ──────────────────────────────────────────────
+# 并发已满时最多等多久再 429（毫秒）。0 = 立刻拒（默认，保持旧行为）。
+# 只对并发排队：速率超限等多久都一样（要等窗口滑动）。
+QUEUE_WAIT_MS = _int("SANDBOX_QUEUE_WAIT_MS", 0)
+MAX_QUEUE_WAIT_MS = _int("SANDBOX_MAX_QUEUE_WAIT_MS", 30_000)

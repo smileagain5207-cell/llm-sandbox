@@ -6,6 +6,7 @@ function calling 入口（app/tools.py）都调这一份，避免三条路径行
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 from typing import Any
@@ -16,6 +17,13 @@ from app.policy import check_code
 from app.quota import QuotaExceeded, QuotaManager
 
 log = logging.getLogger("llm_sandbox")
+
+
+def effective_pool_size(requested: int) -> int:
+    """池大小不能超过全局并发上限：warm 容器也占内存，池开多大就是多少常驻容器。"""
+    if requested <= 0:
+        return 0
+    return min(requested, config.GLOBAL_MAX_CONCURRENCY)
 
 
 class ServiceError(RuntimeError):
@@ -50,11 +58,30 @@ class SandboxService:
     @staticmethod
     def _make_executor() -> SandboxExecutor:
         """SANDBOX_POOL_SIZE>0 时用预热容器池（快 ~320ms），否则走最强的冷路径。"""
-        pool_size = int(os.environ.get("SANDBOX_POOL_SIZE", 0))
+        requested = int(os.environ.get("SANDBOX_POOL_SIZE", 0))
+        pool_size = effective_pool_size(requested)
+        if pool_size != requested and requested > 0:
+            log.warning("SANDBOX_POOL_SIZE=%d 超过全局并发上限，按 %d 开池",
+                        requested, pool_size)
         if pool_size <= 0:
             return SandboxExecutor()
         from app.pool import PooledExecutor
         return PooledExecutor(size=pool_size)
+
+    def close(self) -> None:
+        """关闭执行器（池化的 warm 容器在这里销毁）。重复调用安全。
+
+        进程退出时也要调：否则池里的容器会留到下一个进程启动时的 reap 才被清。
+        """
+        ex = self._executor
+        self._executor = None
+        close = getattr(ex, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception:                     # noqa: BLE001 - 退出路径不能抛
+            log.warning("关闭执行器失败", exc_info=True)
 
     def execute(
         self,
@@ -93,7 +120,8 @@ class SandboxService:
             return payload
 
         try:
-            self.quota.acquire(tenant_id)
+            self.quota.acquire(tenant_id, wait_ms=min(config.QUEUE_WAIT_MS,
+                                                      config.MAX_QUEUE_WAIT_MS))
         except QuotaExceeded as e:
             raise ServiceError(429, e.detail) from e
 
@@ -116,3 +144,5 @@ class SandboxService:
 
 
 service = SandboxService()
+# 进程正常退出时销毁池里的 warm 容器（kill -9 没法拦，靠启动时 reap）
+atexit.register(service.close)

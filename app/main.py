@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -15,15 +16,15 @@ from pydantic import BaseModel, Field
 
 from app import config
 from app.executor import SandboxUnavailable
-from app.service import ServiceError, service
+from app.service import ServiceError, effective_pool_size, service
 
 log = logging.getLogger("llm_sandbox")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """启动时回收上一次进程留下的容器。上一次进程被杀掉时 finally 没机会执行，
-    残留容器会一直占着内存与 PID。只删超龄的（默认 10 分钟），不碰刚开始跑的。"""
+    """启动：回收上一次进程留下的容器（上次被 kill 时 finally 没机会执行，只删超龄的）。
+    关闭：销毁池里的 warm 容器，别留到下一个进程。"""
     if config.REAP_ON_START:
         try:
             n = service.executor.reap_stale()
@@ -31,7 +32,10 @@ async def lifespan(_: FastAPI):
                 log.info("启动回收：删了 %d 个残留容器", n)
         except (ServiceError, SandboxUnavailable) as e:
             log.warning("启动跳过残留容器回收：%s", e)
-    yield
+    try:
+        yield
+    finally:
+        service.close()
 
 
 app = FastAPI(title="llm-sandbox", version="0.2.0", lifespan=lifespan)
@@ -97,6 +101,11 @@ def limits() -> dict:
         "max_stderr_bytes": config.MAX_STDERR_BYTES,
         "mode": config.SANDBOX_MODE,
         "audit_log": bool(config.AUDIT_LOG),
+        "queue_wait_ms": min(config.QUEUE_WAIT_MS, config.MAX_QUEUE_WAIT_MS),
+        "pool_size": effective_pool_size(int(os.environ.get("SANDBOX_POOL_SIZE", 0))),
+        # 全局并发上限 × 单次限额 = 这台机器上的硬天花板
+        "max_total_memory_mb": config.GLOBAL_MAX_CONCURRENCY * config.MEMORY_MB,
+        "max_total_cpus": round(config.GLOBAL_MAX_CONCURRENCY * config.NANO_CPUS / 1e9, 2),
         "quota": service.quota.snapshot(),
     }
 

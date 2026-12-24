@@ -59,6 +59,8 @@ class QuotaManager:
         self._tenants: dict[str, _Tenant] = {}
         self._global_running = 0
         self._lock = threading.Lock()
+        # 排队等并发空位的线程在上面等（wait_ms > 0 时启用）
+        self._cv = threading.Condition(self._lock)
 
     def _tenant(self, tid: str) -> _Tenant:
         with self._lock:
@@ -90,7 +92,33 @@ class QuotaManager:
             t.hits.popleft()
 
     # ── 获取名额（成功后才需要 release） ────────────────────
-    def acquire(self, tenant_id: str) -> None:
+    def acquire(self, tenant_id: str, *, wait_ms: float = 0) -> None:
+        """拿名额。并发已满时最多等 wait_ms 毫秒，等不到再抛 429。
+
+        注意只对并发满排队：速率超限等多久都一样（要等窗口滑动），直接拒。
+        默认 wait_ms=0 保持旧行为 —— 立刻拒。
+        """
+        if wait_ms <= 0:
+            self._try_acquire(tenant_id)
+            return
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            try:
+                self._try_acquire(tenant_id)
+                return
+            except QuotaExceeded as e:
+                if e.kind != "concurrency":
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QuotaExceeded(
+                        "concurrency",
+                        f"{e.detail}（等了 {wait_ms:.0f}ms 仍无空位）",
+                    ) from e
+                with self._cv:
+                    self._cv.wait(min(remaining, 0.05))
+
+    def _try_acquire(self, tenant_id: str) -> None:
         t = self._tenant(tenant_id)
         with t.lock:
             now = time.monotonic()
@@ -126,6 +154,9 @@ class QuotaManager:
         if t is not None:
             with t.lock:
                 t.running = max(0, t.running - 1)
+        # 唤醒等在 _cv 上的请求（acquire 里 wait_ms > 0 的情况）
+        with self._cv:
+            self._cv.notify_all()
 
     def snapshot(self) -> dict:
         with self._lock:
